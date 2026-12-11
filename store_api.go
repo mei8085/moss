@@ -19,6 +19,16 @@ import (
 // in a file.
 var ErrNoValidFooter = errors.New("no-valid-footer")
 
+// ErrStoreVersionMismatch is returned when a store file was written by
+// an incompatible version of moss.  Unlike a torn or half-written file,
+// this is not a transient condition, so opening must not silently fall
+// back to an older file.
+var ErrStoreVersionMismatch = errors.New("store: version mismatch")
+
+// ErrStoreEndianMismatch is returned when a store file was written on a
+// platform with an incompatible endianness.
+var ErrStoreEndianMismatch = errors.New("store: endian mismatch")
+
 // ErrNothingToCompact is an internal error returned when compact is
 // called on a store that is already compacted.
 var ErrNothingToCompact = errors.New("nothing-to-compact")

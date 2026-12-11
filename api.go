@@ -254,7 +254,12 @@ type CollectionOptions struct {
 	OnEvent func(event Event) `json:"-"`
 
 	// ReadOnly means that persisted data and storage files if any,
-	// will remain unchanged.
+	// will remain unchanged.  In particular, a read-only open does not
+	// remove obsolete or stale files, so that it may safely coexist
+	// with a concurrent writer (for example, one performing a
+	// compaction) without destroying the writer's in-progress or
+	// still-referenced files.  Such cleanup is deferred to the next
+	// non-read-only open.
 	ReadOnly bool
 }
 

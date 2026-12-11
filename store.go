@@ -11,6 +11,7 @@ package moss
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/ioutil"
 	"os"
@@ -439,14 +440,24 @@ func checkHeader(file File) error {
 		return err
 	}
 	if hdr.Version != StoreVersion {
-		return fmt.Errorf("store: readHeader wrong version")
+		return fmt.Errorf("%w: current: %v, file: %v",
+			ErrStoreVersionMismatch, StoreVersion, hdr.Version)
 	}
 	if hdr.CreatedEndian != endian() {
-		return fmt.Errorf("store: readHeader endian of file was: %s, need: %s",
-			hdr.CreatedEndian, endian())
+		return fmt.Errorf("%w: file was: %s, need: %s",
+			ErrStoreEndianMismatch, hdr.CreatedEndian, endian())
 	}
 
 	return nil
+}
+
+// isStoreIncompatibleErr returns true for errors that describe a store
+// file which is durably incompatible with the current process (a
+// different format version or endianness).  Such errors are not
+// transient, so openStore should not fall back to an older file.
+func isStoreIncompatibleErr(err error) bool {
+	return errors.Is(err, ErrStoreVersionMismatch) ||
+		errors.Is(err, ErrStoreEndianMismatch)
 }
 
 // --------------------------------------------------------
@@ -576,6 +587,8 @@ func openStore(dir string, options StoreOptions) (*Store, error) {
 			" files found: %q", fnames)
 	}
 
+	var lastErr error
+
 	for i := len(fnames) - 1; i >= 0; i-- {
 		var flag int
 		var perm os.FileMode
@@ -595,18 +608,44 @@ func openStore(dir string, options StoreOptions) (*Store, error) {
 		err = checkHeader(file)
 		if err != nil {
 			file.Close()
-			return nil, err
+			if isStoreIncompatibleErr(err) {
+				return nil, err
+			}
+			// A file that's still being created by a concurrent writer
+			// (or a leftover, half-written file) may not yet have a
+			// complete header.  Treat it as unusable for now and fall
+			// back to an older file, which holds the last complete
+			// commit.
+			lastErr = err
+			continue
 		}
 
 		// Will recursively restore ChildFooters of childCollections
 		footer, err := ReadFooter(&options, file) // Footer owns file on success.
 		if err != nil {
 			file.Close()
+			lastErr = err
 			continue
 		}
 
-		if !options.KeepFiles {
-			rmFiles := append(fnames[0:i], fnames[i+1:]...)
+		// IMPORTANT: A read-only open must never modify the storage
+		// files.  In particular, it must not clean up "unused" files,
+		// because a concurrent writer may still be compacting into one
+		// of them (its footer becomes visible only at the end of the
+		// compaction) or may still need the older files it references.
+		// Deleting such a file here would make the writer lose the
+		// compaction output, and a subsequent full compaction of the
+		// writer could then leave the directory with no valid commit
+		// at all.  Cleanup is therefore only performed by non-read-only
+		// opens.
+		if !options.KeepFiles && !options.CollectionOptions.ReadOnly {
+			rmFiles := make([]string, 0, len(fnames)-1)
+			for j := range fnames {
+				if j != i {
+					rmFiles = append(rmFiles, fnames[j])
+				}
+			}
+
 			if options.CollectionOptions.Log != nil {
 				options.CollectionOptions.Log("store: openStore,"+
 					" files to remove: %q", rmFiles)
@@ -629,6 +668,11 @@ func openStore(dir string, options StoreOptions) (*Store, error) {
 			fileRefMap:   make(map[string]*FileRef),
 			abortCh:      make(chan struct{}),
 		}, nil
+	}
+
+	if lastErr != nil {
+		return nil, fmt.Errorf("store: could not open/parse"+
+			" any file, dir: %s, last err: %w", dir, lastErr)
 	}
 
 	return nil, fmt.Errorf("store: could not open/parse"+
@@ -747,7 +791,10 @@ func restoreCollection(co *CollectionOptions, storeFooter *Footer) (
 func removeFiles(dir string, fnames []string) error {
 	for _, fname := range fnames {
 		err := os.Remove(path.Join(dir, fname))
-		if err != nil {
+		if err != nil && !os.IsNotExist(err) {
+			// A file that's already gone is not an error: cleanup may race
+			// with an asynchronous removal of a superseded file by a
+			// concurrent or just-closed writer.
 			return err
 		}
 	}

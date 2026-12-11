@@ -12,7 +12,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/blevesearch/mmap-go"
@@ -132,6 +134,14 @@ func ReadFooter(options *StoreOptions, file File) (*Footer, error) {
 
 // ScanFooter scans a file backwards from the given pos for a valid
 // Footer, adding ref-counts to fref on success.
+//
+// The scan tolerates torn or not-yet-complete footers.  A concurrent
+// writer (for example, one performing a partial compaction that appends
+// a new footer to this same file, or a reader racing the very first
+// write into a freshly created file) can make an invalid footer
+// temporarily visible.  Such a footer is skipped and the scan continues
+// backwards to an older, complete footer, so a read-only open can always
+// find the last complete commit.  Only true I/O errors are returned.
 func ScanFooter(options *StoreOptions, fref *FileRef, fileName string,
 	pos int64) (*Footer, error) {
 	footerBeg := make([]byte, footerBegLen)
@@ -147,7 +157,19 @@ func ScanFooter(options *StoreOptions, fref *FileRef, fileName string,
 
 			n, err := fref.file.ReadAt(footerBeg, pos)
 			if err != nil {
+				if errors.Is(err, io.EOF) {
+					// Reading past the end of a concurrently growing
+					// file; keep scanning backwards.
+					pos -= int64(StorePageSize)
+					continue
+				}
 				return nil, err
+			}
+			if n < footerBegLen {
+				// Short read (e.g. a file that's still growing); keep
+				// scanning backwards.
+				pos -= int64(StorePageSize)
+				continue
 			}
 
 			if n == footerBegLen &&
@@ -160,78 +182,117 @@ func ScanFooter(options *StoreOptions, fref *FileRef, fileName string,
 			pos -= int64(StorePageSize)
 		}
 
-		// Read and check the potential footer.
-		footerBegBuf := bytes.NewBuffer(footerBeg[2*lenMagicBeg:])
-
-		var version uint32
-		if err := binary.Read(footerBegBuf, StoreEndian, &version); err != nil {
-			return nil, err
-		}
-		if version != StoreVersion {
-			return nil, fmt.Errorf("store: version mismatch, "+
-				"current: %v != found: %v", StoreVersion, version)
-		}
-
-		var length uint32
-		if err := binary.Read(footerBegBuf, StoreEndian, &length); err != nil {
-			return nil, err
-		}
-
-		data := make([]byte, int64(length)-int64(footerBegLen))
-
-		n, err := fref.file.ReadAt(data, pos+int64(footerBegLen))
+		f, ok, err := readFooterAt(options, fref, fileName, pos, footerBeg)
 		if err != nil {
 			return nil, err
 		}
-
-		if n == len(data) &&
-			bytes.Equal(StoreMagicEnd, data[n-lenMagicEnd*2:n-lenMagicEnd]) &&
-			bytes.Equal(StoreMagicEnd, data[n-lenMagicEnd:]) {
-
-			content := int(length) - footerBegLen - footerEndLen
-			b := bytes.NewBuffer(data[content:])
-
-			var offset int64
-			if err = binary.Read(b, StoreEndian, &offset); err != nil {
-				return nil, err
-			}
-			if offset != pos {
-				return nil, fmt.Errorf("store: offset mismatch, "+
-					"wanted: %v != found: %v", offset, pos)
-			}
-
-			var length1 uint32
-			if err = binary.Read(b, StoreEndian, &length1); err != nil {
-				return nil, err
-			}
-			if length1 != length {
-				return nil, fmt.Errorf("store: length mismatch, "+
-					"wanted: %v != found: %v", length1, length)
-			}
-
-			f := &Footer{refs: 1, fileName: fileName, filePos: offset}
-
-			err = json.Unmarshal(data[:content], f)
-			if err != nil {
-				return nil, err
-			}
-
-			// json.Unmarshal would have just loaded the map.
-			// We now need to load each segment into the map.
-			// Also recursively load child footer segment stacks.
-			err = f.loadSegments(options, fref)
-			if err != nil {
-				return nil, err
-			}
-
+		if ok {
 			return f, nil
 		}
-		// Else, invalid footer - StoreMagicEnd missing and/or file
-		// pos out of bounds.
 
-		// Footer was invalid, so keep scanning.
+		// Else, invalid footer - it may be torn, partially written by a
+		// concurrent writer, or just a magic byte sequence that happens
+		// to appear in the data.  Keep scanning backwards.
 		pos -= int64(StorePageSize)
 	}
+}
+
+// readFooterAt tries to decode a footer whose StoreMagicBeg prefix was
+// already found at pos.  It returns (footer, true, nil) on success,
+// (nil, false, nil) when the candidate is not a complete, valid footer,
+// and (nil, false, err) on a real I/O error.
+func readFooterAt(options *StoreOptions, fref *FileRef, fileName string,
+	pos int64, footerBeg []byte) (*Footer, bool, error) {
+	footerBegBuf := bytes.NewBuffer(footerBeg[2*lenMagicBeg:])
+
+	var version uint32
+	if err := binary.Read(footerBegBuf, StoreEndian, &version); err != nil {
+		return nil, false, nil
+	}
+	// The file header was already validated by openStore(), so a
+	// mismatched version here means a torn or corrupted footer, not an
+	// incompatible file format.
+	if version != StoreVersion {
+		return nil, false, nil
+	}
+
+	var length uint32
+	if err := binary.Read(footerBegBuf, StoreEndian, &length); err != nil {
+		return nil, false, nil
+	}
+
+	// Validate the declared footer length before allocating or slicing,
+	// so a torn length field can't trigger a panic or a huge allocation.
+	if int64(length) < int64(footerBegLen)+int64(footerEndLen) {
+		return nil, false, nil
+	}
+
+	// Re-stat per candidate, since a concurrent writer may have just
+	// completed and grown the file.  When unavailable, fall back to the
+	// fixed upper bound below.
+	if finfo, err := fref.file.Stat(); err == nil &&
+		pos+int64(length) > finfo.Size() {
+		// The footer would extend beyond the current end of a file that
+		// may still be growing under us; treat it as not yet complete.
+		return nil, false, nil
+	}
+
+	data := make([]byte, int64(length)-int64(footerBegLen))
+
+	n, err := fref.file.ReadAt(data, pos+int64(footerBegLen))
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if n < len(data) {
+		return nil, false, nil
+	}
+
+	if n < lenMagicEnd*2 ||
+		!bytes.Equal(StoreMagicEnd, data[n-lenMagicEnd*2:n-lenMagicEnd]) ||
+		!bytes.Equal(StoreMagicEnd, data[n-lenMagicEnd:]) {
+		return nil, false, nil
+	}
+
+	content := int(length) - footerBegLen - footerEndLen
+	b := bytes.NewBuffer(data[content:])
+
+	var offset int64
+	if err = binary.Read(b, StoreEndian, &offset); err != nil {
+		return nil, false, nil
+	}
+	if offset != pos {
+		return nil, false, nil
+	}
+
+	var length1 uint32
+	if err = binary.Read(b, StoreEndian, &length1); err != nil {
+		return nil, false, nil
+	}
+	if length1 != length {
+		return nil, false, nil
+	}
+
+	f := &Footer{refs: 1, fileName: fileName, filePos: offset}
+
+	err = json.Unmarshal(data[:content], f)
+	if err != nil {
+		return nil, false, nil
+	}
+
+	// json.Unmarshal would have just loaded the map.
+	// We now need to load each segment into the map.
+	// Also recursively load child footer segment stacks.
+	err = f.loadSegments(options, fref)
+	if err != nil {
+		// Not a usable complete commit (for example, its segment data
+		// isn't visible yet); keep scanning for an older footer.
+		return nil, false, nil
+	}
+
+	return f, true, nil
 }
 
 // --------------------------------------------------------
