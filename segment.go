@@ -681,7 +681,11 @@ func persistBasicSegment(
 	kvsPos := pageAlignCeil(pos)
 	bufPos := pageAlignCeil(kvsPos + int64(len(kvsBuf)))
 
-	ioCh := make(chan ioResult)
+	// Use a buffered channel so that both writer goroutines can always
+	// complete and be reaped, even when the first result is an error.
+	// Otherwise, a persistently failing write would leak a goroutine on
+	// every failed persistence attempt.
+	ioCh := make(chan ioResult, 2)
 
 	go func() {
 		kvsWritten, err := file.WriteAt(kvsBuf, kvsPos)
@@ -694,19 +698,32 @@ func persistBasicSegment(
 	}()
 
 	resMap := map[string]ioResult{}
-	for len(resMap) < 2 {
+	var rvErr error
+	for received := 0; received < 2; received++ {
 		res := <-ioCh
 		if res.err != nil {
-			return rv, res.err
+			// Remember the first error, but keep draining so that no
+			// writer goroutine is left blocked on the channel.
+			if rvErr == nil {
+				rvErr = res.err
+			}
+			continue
 		}
 		if res.want != res.got {
-			return rv, fmt.Errorf("store: persistSegment error writing,"+
-				" res: %+v, err: %v", res, res.err)
+			if rvErr == nil {
+				rvErr = fmt.Errorf("store: persistSegment error writing,"+
+					" res: %+v, err: %v", res, res.err)
+			}
+			continue
 		}
 		resMap[res.kind] = res
 	}
 
 	close(ioCh)
+
+	if rvErr != nil {
+		return rv, rvErr
+	}
 
 	return SegmentLoc{
 		Kind:       seg.Kind(),

@@ -284,6 +284,28 @@ func (s *Store) compact(footer *Footer, partialCompactStart int,
 	}
 	defer frefCompact.DecRef()
 
+	// Capture the file's size before compaction appends anything, so that
+	// a failed partial compaction can rollback its partial writes instead
+	// of leaving useless bytes in the file.
+	var fileSizeBefore int64
+	if partialCompactStart != 0 {
+		var finfo os.FileInfo
+		finfo, err = fileCompact.Stat()
+		if err != nil {
+			return err
+		}
+		fileSizeBefore = finfo.Size()
+	}
+
+	onError := func(err error) error {
+		if partialCompactStart == 0 {
+			s.removeFileOnClose(frefCompact)
+		} else {
+			s.rollbackFileWrites(fileCompact, fileSizeBefore)
+		}
+		return err
+	}
+
 	syncAfterBytes := 0
 	if s.options != nil {
 		syncAfterBytes = s.options.CompactionSyncAfterBytes
@@ -298,10 +320,7 @@ func (s *Store) compact(footer *Footer, partialCompactStart int,
 		partialCompactStart != 0, // Include deletions for partialCompactions.
 		syncAfterBytes)
 	if err != nil {
-		if partialCompactStart == 0 {
-			s.removeFileOnClose(frefCompact)
-		}
-		return err
+		return onError(err)
 	}
 
 	// Prefix restore the footer's partialCompactStart.
@@ -316,18 +335,12 @@ func (s *Store) compact(footer *Footer, partialCompactStart int,
 
 	err = s.persistFooter(fileCompact, compactFooter, persistOptions)
 	if err != nil {
-		if partialCompactStart == 0 {
-			s.removeFileOnClose(frefCompact)
-		}
-		return err
+		return onError(err)
 	}
 
 	err = compactFooter.loadSegments(s.options, frefCompact)
 	if err != nil {
-		if partialCompactStart == 0 {
-			s.removeFileOnClose(frefCompact)
-		}
-		return err
+		return onError(err)
 	}
 
 	s.m.Lock()

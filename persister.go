@@ -13,6 +13,24 @@ import (
 	"time"
 )
 
+// persisterRetryInterval is the minimum amount of time between
+// persistence attempts after a persistence error.  It caps the retry
+// rate below 20 attempts per second (a 60ms floor yields ~16.7/sec).
+var persisterRetryInterval = 60 * time.Millisecond
+
+// persisterRetryDutyFactor scales the failed-attempt duration to derive
+// the retry wait.  Waiting for (factor * attemptDuration) after a
+// failure keeps the persister busy for at most ~1/(1+factor) of the
+// wall clock, which in turn bounds CPU usage to well under 0.2 seconds
+// of CPU per elapsed second even when attempts themselves are CPU-heavy.
+var persisterRetryDutyFactor = 5
+
+// persisterRetryMaxWait caps the retry wait so that, once a fault is
+// cleared, pending data is retried (and persisted) promptly -- well
+// within the 5 second recovery budget, regardless of how slow the
+// failing attempts were.
+var persisterRetryMaxWait = 1 * time.Second
+
 // runPersister() implements the persister task.
 func (m *collection) runPersister() {
 	defer func() {
@@ -75,6 +93,14 @@ OUTER:
 
 			m.OnError(err)
 
+			// Rate-limit retries so that a persistently failing
+			// lower-level storage cannot make the persister spin,
+			// burning CPU and flooding OnError().  The wait is
+			// interruptible so that Close() is not delayed.
+			if !m.waitPersisterRetry(time.Since(startTime)) {
+				return
+			}
+
 			continue OUTER
 		}
 
@@ -135,4 +161,34 @@ OUTER:
 	// TODO: WaitForMerger() also considers stackClean?
 	// TODO: Track popular Get() keys?
 	// TODO: Track shadowing during merges for writes.
+}
+
+// waitPersisterRetry sleeps before a failed persistence attempt is
+// retried.  The sleep is at least persisterRetryInterval and is scaled
+// up to persisterRetryDutyFactor times the failed attempt's duration,
+// which bounds the persister's CPU duty cycle even for expensive
+// attempts, but never exceeds persisterRetryMaxWait so that recovery
+// stays prompt.  It returns false when the collection is closing, so
+// that Close() is not blocked by the retry wait.
+func (m *collection) waitPersisterRetry(attemptDuration time.Duration) bool {
+	wait := persisterRetryInterval
+	if scaled := time.Duration(persisterRetryDutyFactor) * attemptDuration; scaled > wait {
+		wait = scaled
+	}
+	if wait > persisterRetryMaxWait {
+		wait = persisterRetryMaxWait
+	}
+	if wait <= 0 {
+		return !m.isClosed()
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case <-m.stopCh:
+		return false
+	case <-timer.C:
+		return true
+	}
 }

@@ -90,7 +90,7 @@ type Footer struct {
 // persist helps the store implement the lower-level-update func.  The
 // higher snapshot may be nil.
 func (s *Store) persist(higher Snapshot, persistOptions StorePersistOptions) (
-	Snapshot, error) {
+	rvSnap Snapshot, rvErr error) {
 	wasCompacted, err := s.compactMaybe(higher, persistOptions)
 	if err != nil {
 		return nil, err
@@ -117,11 +117,39 @@ func (s *Store) persist(higher Snapshot, persistOptions StorePersistOptions) (
 		return s.Snapshot()
 	}
 
-	fref, file, err := s.startOrReuseFile()
+	fref, file, reused, err := s.startOrReuseFileEx()
 	if err != nil {
 		return nil, err
 	}
 	defer fref.DecRef()
+
+	// Capture the file's size before this attempt appends anything, so
+	// that a failed attempt can rollback its partial writes.  Otherwise,
+	// a persistently failing storage layer would grow the data file with
+	// useless bytes on every retry.
+	var fileSizeBefore int64
+	if reused {
+		finfo, err := file.Stat()
+		if err != nil {
+			return nil, err
+		}
+		fileSizeBefore = finfo.Size()
+	}
+
+	defer func() {
+		if rvErr == nil {
+			return
+		}
+		if reused {
+			// The file is still referenced by the last good footer, so
+			// just trim back any bytes appended by this failed attempt.
+			s.rollbackFileWrites(file, fileSizeBefore)
+		} else {
+			// This attempt created a brand new file that was never
+			// referenced by a good footer -- remove it entirely.
+			s.removeFileOnClose(fref)
+		}
+	}()
 
 	// TODO: Pre-allocate file space up front?
 
@@ -136,12 +164,15 @@ func (s *Store) persist(higher Snapshot, persistOptions StorePersistOptions) (
 	// Recursively write out all the segments of the snapshot.
 	err = s.persistSegments(ss, footer, file, fref)
 	if err != nil {
+		// Note: no footer.DecRef() here, as no ref-counts have yet been
+		// added for this new footer's SegmentLocs.
 		return nil, err
 	}
 
 	// Recursively load all segments of the newly persisted footer.
 	err = footer.loadSegments(s.options, fref)
 	if err != nil {
+		// loadSegments() cleans up any ref-counts it added on error.
 		return nil, err
 	}
 
@@ -252,6 +283,16 @@ func (s *Store) persistSegments(ss *segmentStack, footer *Footer,
 // startOrReuseFile either creates a new file or reuses the file from
 // the last/current footer.
 func (s *Store) startOrReuseFile() (fref *FileRef, file File, err error) {
+	fref, file, _, err = s.startOrReuseFileEx()
+	return fref, file, err
+}
+
+// startOrReuseFileEx is like startOrReuseFile(), but also reports
+// whether an existing file was reused (as opposed to a new file being
+// created), which callers need in order to safely rollback a failed
+// persistence attempt.
+func (s *Store) startOrReuseFileEx() (
+	fref *FileRef, file File, reused bool, err error) {
 	s.m.Lock()
 	defer s.m.Unlock()
 
@@ -263,11 +304,39 @@ func (s *Store) startOrReuseFile() (fref *FileRef, file File, err error) {
 			fref := slocs[0].mref.fref
 			file := fref.AddRef()
 
-			return fref, file, nil
+			return fref, file, true, nil
 		}
 	}
 
-	return s.startFileLOCKED()
+	fref, file, err = s.startFileLOCKED()
+
+	return fref, file, false, err
+}
+
+// rollbackFileWrites trims a file back to its previously captured size,
+// discarding any bytes appended by a failed persistence attempt.  Errors
+// are logged and otherwise ignored, since the original persistence error
+// is more important to report to the caller.
+func (s *Store) rollbackFileWrites(file File, sizeBefore int64) {
+	finfo, err := file.Stat()
+	if err != nil {
+		s.logRollbackError("stat", err)
+		return
+	}
+	if finfo.Size() <= sizeBefore {
+		return
+	}
+	if err = file.Truncate(sizeBefore); err != nil {
+		s.logRollbackError("truncate", err)
+	}
+}
+
+func (s *Store) logRollbackError(op string, err error) {
+	if s.options != nil && s.options.CollectionOptions.Log != nil {
+		s.options.CollectionOptions.Log(
+			"store: could not rollback file after failed persist, op: %s, err: %v",
+			op, err)
+	}
 }
 
 func (s *Store) startFileLOCKED() (*FileRef, File, error) {
