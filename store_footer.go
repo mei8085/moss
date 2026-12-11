@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/blevesearch/mmap-go"
@@ -132,9 +133,20 @@ func ReadFooter(options *StoreOptions, file File) (*Footer, error) {
 
 // ScanFooter scans a file backwards from the given pos for a valid
 // Footer, adding ref-counts to fref on success.
+//
+// When the most recent footer is only partially written or is
+// corrupted (e.g., a torn write at the tail of the file), the scan
+// skips over it and continues backwards, so that the previous
+// complete commit found in the same file can be recovered instead.
 func ScanFooter(options *StoreOptions, fref *FileRef, fileName string,
 	pos int64) (*Footer, error) {
 	footerBeg := make([]byte, footerBegLen)
+
+	finfo, err := fref.file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	fileSize := finfo.Size()
 
 	// Align pos to the start of a page (floor).
 	pos = pageAlignFloor(pos)
@@ -146,7 +158,7 @@ func ScanFooter(options *StoreOptions, fref *FileRef, fileName string,
 			}
 
 			n, err := fref.file.ReadAt(footerBeg, pos)
-			if err != nil {
+			if err != nil && err != io.EOF {
 				return nil, err
 			}
 
@@ -167,20 +179,31 @@ func ScanFooter(options *StoreOptions, fref *FileRef, fileName string,
 		if err := binary.Read(footerBegBuf, StoreEndian, &version); err != nil {
 			return nil, err
 		}
-		if version != StoreVersion {
-			return nil, fmt.Errorf("store: version mismatch, "+
-				"current: %v != found: %v", StoreVersion, version)
-		}
 
 		var length uint32
 		if err := binary.Read(footerBegBuf, StoreEndian, &length); err != nil {
 			return nil, err
 		}
 
-		data := make([]byte, int64(length)-int64(footerBegLen))
+		// A valid footer has the current version, and a length that at
+		// least covers the footer framing and that does not extend past
+		// the end of the file.  The length is validated here, before it
+		// is used to size any allocation, so that a corrupt or partially
+		// written footer cannot drive an allocation beyond the file's
+		// readable range.
+		footerLen := int64(length)
+		if version != StoreVersion ||
+			footerLen < int64(footerBegLen+footerEndLen) ||
+			pos+footerLen > fileSize {
+			// Invalid footer, so keep scanning.
+			pos -= int64(StorePageSize)
+			continue
+		}
+
+		data := make([]byte, footerLen-int64(footerBegLen))
 
 		n, err := fref.file.ReadAt(data, pos+int64(footerBegLen))
-		if err != nil {
+		if err != nil && err != io.EOF {
 			return nil, err
 		}
 
@@ -195,39 +218,32 @@ func ScanFooter(options *StoreOptions, fref *FileRef, fileName string,
 			if err = binary.Read(b, StoreEndian, &offset); err != nil {
 				return nil, err
 			}
-			if offset != pos {
-				return nil, fmt.Errorf("store: offset mismatch, "+
-					"wanted: %v != found: %v", offset, pos)
-			}
 
 			var length1 uint32
 			if err = binary.Read(b, StoreEndian, &length1); err != nil {
 				return nil, err
 			}
-			if length1 != length {
-				return nil, fmt.Errorf("store: length mismatch, "+
-					"wanted: %v != found: %v", length1, length)
+
+			if offset == pos && length1 == length {
+				f := &Footer{refs: 1, fileName: fileName, filePos: offset}
+
+				err = json.Unmarshal(data[:content], f)
+				if err == nil {
+					// json.Unmarshal would have just loaded the map.
+					// We now need to load each segment into the map.
+					// Also recursively load child footer segment stacks.
+					err = f.loadSegments(options, fref)
+				}
+
+				if err == nil {
+					return f, nil
+				}
 			}
-
-			f := &Footer{refs: 1, fileName: fileName, filePos: offset}
-
-			err = json.Unmarshal(data[:content], f)
-			if err != nil {
-				return nil, err
-			}
-
-			// json.Unmarshal would have just loaded the map.
-			// We now need to load each segment into the map.
-			// Also recursively load child footer segment stacks.
-			err = f.loadSegments(options, fref)
-			if err != nil {
-				return nil, err
-			}
-
-			return f, nil
+			// Else, invalid footer - mismatched offset/length, corrupt
+			// metadata, or segments that fail to load.
 		}
-		// Else, invalid footer - StoreMagicEnd missing and/or file
-		// pos out of bounds.
+		// Else, invalid footer - StoreMagicEnd missing, incomplete
+		// read and/or file pos out of bounds.
 
 		// Footer was invalid, so keep scanning.
 		pos -= int64(StorePageSize)
