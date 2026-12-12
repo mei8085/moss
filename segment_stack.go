@@ -46,6 +46,7 @@ func (ss *segmentStack) addRef() {
 func (ss *segmentStack) decRef() {
 	ss.m.Lock()
 	ss.refs--
+	var childSegStacks map[string]*segmentStack
 	if ss.refs <= 0 {
 		if ss.stats != nil { // Only update stats if snapshot is on collection.
 			atomic.AddUint64(&ss.stats.TotSnapshotInternalClose, 1)
@@ -54,8 +55,21 @@ func (ss *segmentStack) decRef() {
 			ss.lowerLevelSnapshot.Close()
 			ss.lowerLevelSnapshot = nil
 		}
+		// A segmentStack owns one ref on each of its child segStacks
+		// (created with refs==1), so release that ownership recursively
+		// when finally freed -- otherwise the children's lowerLevelSnapshots
+		// (mmap/FileRef handles once a store is attached) are never closed
+		// and superseded data files are never deleted.
+		childSegStacks = ss.childSegStacks
+		ss.childSegStacks = nil
 	}
 	ss.m.Unlock()
+
+	// Outside the lock (each child's decRef takes the child's own lock
+	// and recurses into grandchildren).
+	for _, childSegStack := range childSegStacks {
+		childSegStack.decRef()
+	}
 }
 
 // ------------------------------------------------------
@@ -66,6 +80,37 @@ func (ss *segmentStack) Close() error {
 		ss.decRef()
 	}
 	return nil
+}
+
+// ------------------------------------------------------
+
+// childStacks returns a shallow copy of ss's child segment stacks, taken
+// under ss.m.  decRef() nils ss.childSegStacks at end-of-life under the
+// same lock, so every reader must go through this (or childStack) rather
+// than ranging the map directly -- a lockless range would data-race that
+// write.  Returns nil (no allocation) for the common case of no child
+// collections.  The returned map is a private copy the caller may range
+// without the lock; the child stacks it references stay valid as long as
+// the caller holds the parent alive (a parent owns a ref on each child).
+func (ss *segmentStack) childStacks() map[string]*segmentStack {
+	ss.m.Lock()
+	defer ss.m.Unlock()
+	if len(ss.childSegStacks) == 0 {
+		return nil
+	}
+	rv := make(map[string]*segmentStack, len(ss.childSegStacks))
+	for name, childSegStack := range ss.childSegStacks {
+		rv[name] = childSegStack
+	}
+	return rv
+}
+
+// childStack returns the child segment stack for the given name (nil if
+// none), reading ss.childSegStacks under ss.m -- see childStacks.
+func (ss *segmentStack) childStack(name string) *segmentStack {
+	ss.m.Lock()
+	defer ss.m.Unlock()
+	return ss.childSegStacks[name]
 }
 
 // ------------------------------------------------------
@@ -181,24 +226,37 @@ func (sss *SegmentStackStats) AddTo(dest *SegmentStackStats) {
 	dest.CurSegments += sss.CurSegments
 }
 
-// Stats returns the stats for this segment stack.
+// Stats returns the stats for this segment stack, including the stats of
+// all of its (recursive) child collection segment stacks -- so that a
+// child-only write registers as dirty in CurDirtyOps/CurDirtyBytes (which
+// drives waitForPersistence and the MaxDirtyOps/MaxDirtyKeyValBytes
+// back-pressure).  This mirrors isEmpty(), which likewise recurses.
 func (ss *segmentStack) Stats() *SegmentStackStats {
-	rv := &SegmentStackStats{CurSegments: uint64(len(ss.a))}
+	rv := &SegmentStackStats{}
+	ss.statsTo(rv)
+	return rv
+}
+
+// statsTo accumulates this segment stack's stats (and its child
+// collections' stats, recursively) into rv.
+func (ss *segmentStack) statsTo(rv *SegmentStackStats) {
+	rv.CurSegments += uint64(len(ss.a))
 	for _, seg := range ss.a {
 		rv.CurOps += uint64(seg.Len())
 		nk, nv := seg.NumKeyValBytes()
 		rv.CurBytes += nk + nv
 	}
-	return rv
+	for _, childSegStack := range ss.childStacks() {
+		childSegStack.statsTo(rv)
+	}
 }
 
 // ChildCollectionNames returns an array of child collection name strings.
 func (ss *segmentStack) ChildCollectionNames() ([]string, error) {
-	var childCollections = make([]string, len(ss.childSegStacks))
-	idx := 0
-	for name := range ss.childSegStacks {
-		childCollections[idx] = name
-		idx++
+	childStacks := ss.childStacks()
+	childCollections := make([]string, 0, len(childStacks))
+	for name := range childStacks {
+		childCollections = append(childCollections, name)
 	}
 	return childCollections, nil
 }
@@ -207,11 +265,8 @@ func (ss *segmentStack) ChildCollectionNames() ([]string, error) {
 // collection by its name.
 func (ss *segmentStack) ChildCollectionSnapshot(childCollectionName string) (
 	Snapshot, error) {
-	if ss.childSegStacks == nil {
-		return nil, nil
-	}
-	childSegStack, exists := ss.childSegStacks[childCollectionName]
-	if !exists {
+	childSegStack := ss.childStack(childCollectionName)
+	if childSegStack == nil {
 		return nil, nil
 	}
 	childSegStack.addRef()
@@ -222,7 +277,7 @@ func (ss *segmentStack) ChildCollectionSnapshot(childCollectionName string) (
 // are sorted from 0 to end.
 func (ss *segmentStack) ensureFullySorted() {
 	ss.ensureSorted(0, len(ss.a)-1)
-	for _, childSnapshot := range ss.childSegStacks {
+	for _, childSnapshot := range ss.childStacks() {
 		childSnapshot.ensureFullySorted()
 	}
 }
@@ -231,7 +286,7 @@ func (ss *segmentStack) isEmpty() bool {
 	if len(ss.a) > 0 {
 		return false
 	}
-	for _, childSegStack := range ss.childSegStacks {
+	for _, childSegStack := range ss.childStacks() {
 		if !childSegStack.isEmpty() {
 			return false
 		}

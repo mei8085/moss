@@ -809,14 +809,21 @@ type batch struct {
 	// A batch is a type of segment with childCollections.
 	*segment
 
-	// childBatches track the segments of child collections indexed by their
-	// unique collection names.
+	// childBatches track the (created/updated) segments of child
+	// collections indexed by their unique collection names.
 	childBatches map[string]*batch
-}
 
-// deletedChildBatchMarker conveys a delete request from
-// DelChildCollection() to ExecuteBatch().
-var deletedChildBatchMarker = &batch{}
+	// childCollectionsDeleted records, as first-class immutable batch
+	// content, which child collections were deleted in this batch (a set
+	// of names).  Deletes are tracked separately from childBatches -- not
+	// as a sentinel stuffed into that same map -- so that a same-batch
+	// DelChildCollection(name) + NewChildCollectionBatch(name) do not
+	// collide on one slot.  At execute time buildStackDirtyTop applies
+	// these deletes first (dropping the prior incarnation); a name present
+	// in BOTH sets is a delete+recreate, so the recreate mints a fresh
+	// incarNum, exactly as a cross-batch delete+recreate does.
+	childCollectionsDeleted map[string]bool
+}
 
 // newBatch() allocates a segment with hinted amount of resources.
 func newBatch(rootCollection *collection, options BatchOptions) (
@@ -852,21 +859,19 @@ func (b *batch) DelChildCollection(collectionName string) error {
 		return ErrNoSuchCollection
 	}
 
-	if b.childBatches == nil { // No previous child batches seen.
-		b.childBatches = make(map[string]*batch)
+	if b.childCollectionsDeleted == nil {
+		b.childCollectionsDeleted = make(map[string]bool)
 	}
+	b.childCollectionsDeleted[collectionName] = true
 
-	// The parent batch remembers this batch with deletion sentinel.
-	b.childBatches[collectionName] = deletedChildBatchMarker
+	// A same-batch New(name) then Del(name) cancels the create: drop any
+	// child batch so only the delete remains.
+	delete(b.childBatches, collectionName)
 
 	return nil
 }
 
 func (b *batch) readyDeferredSort() {
-	if b == deletedChildBatchMarker {
-		return
-	}
-
 	for _, childBatch := range b.childBatches {
 		childBatch.readyDeferredSort()
 	}
@@ -877,10 +882,6 @@ func (b *batch) readyDeferredSort() {
 // RequestSort() returns true if all child batches are sorted and
 // false if sorting has been asynchronously scheduled.
 func (b *batch) RequestSort() bool {
-	if b == deletedChildBatchMarker {
-		return true
-	}
-
 	// false because we must never wait for sorter else it can deadlock.
 	sorted := b.segment.RequestSort(false)
 
@@ -892,10 +893,6 @@ func (b *batch) RequestSort() bool {
 }
 
 func (b *batch) doSort() {
-	if b == deletedChildBatchMarker {
-		return
-	}
-
 	b.segment.doSort()
 
 	for _, childBatch := range b.childBatches {
@@ -904,10 +901,10 @@ func (b *batch) doSort() {
 }
 
 func (b *batch) isEmpty() bool {
-	if len(b.childBatches) != 0 {
-		// Presence of child batches indicates a non-empty batch even
-		// if the child batches themselves are empty. This is so that
-		// collection creation/deletions will work.
+	if len(b.childBatches) != 0 || len(b.childCollectionsDeleted) != 0 {
+		// Presence of child batches or child-collection deletes indicates
+		// a non-empty batch even if the child batches themselves are
+		// empty. This is so that collection creation/deletions will work.
 		return false
 	}
 

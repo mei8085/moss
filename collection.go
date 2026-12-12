@@ -419,15 +419,25 @@ func (m *collection) buildStackDirtyTop(b *batch, curStackTop *segmentStack) (
 			rv.a = append(rv.a, b.segment)
 		}
 
-		for cName, cBatch := range b.childBatches {
-			if cBatch == deletedChildBatchMarker { // child1 in diagram above.
-				delete(m.childCollections, cName)
-				continue
-			}
+		// Apply child-collection deletes first (child1 in diagram above),
+		// dropping the prior incarnation.  A pure delete ends here; a
+		// same-batch delete+recreate (name also in childBatches) then
+		// falls through the create loop below and, seeing !exists, mints
+		// a fresh incarNum -- exactly as a cross-batch delete+recreate.
+		for cName := range b.childCollectionsDeleted {
+			delete(m.childCollections, cName)
+		}
 
+		for cName, cBatch := range b.childBatches {
 			if len(m.childCollections) == 0 {
 				m.childCollections = make(map[string]*collection)
 			}
+
+			// reincarnate: this child was also deleted in this batch, so
+			// its prior incarnation was just dropped above -- do not carry
+			// over its old dirty segments.
+			reincarnate := b.childCollectionsDeleted[cName]
+
 			childCollection, exists := m.childCollections[cName]
 			if !exists { // Child collection being created for first time.
 				m.highestIncarNum++
@@ -444,9 +454,11 @@ func (m *collection) buildStackDirtyTop(b *batch, curStackTop *segmentStack) (
 				rv.childSegStacks = make(map[string]*segmentStack)
 			}
 			var prevChildSegStack *segmentStack
-			if curStackTop != nil && len(curStackTop.childSegStacks) > 0 {
+			if !reincarnate && curStackTop != nil {
 				// child2 from existing stackDirtyTop in diagram above.
-				prevChildSegStack = curStackTop.childSegStacks[cName]
+				// (Skipped on a same-batch delete+recreate: the prior
+				// incarnation's dirty segments must not carry over.)
+				prevChildSegStack = curStackTop.childStack(cName)
 			}
 
 			// Recursively merge & build the child collection batches.
@@ -461,7 +473,7 @@ func (m *collection) buildStackDirtyTop(b *batch, curStackTop *segmentStack) (
 
 	// There could be child collections in existing curStackTop that
 	// were not in the batch, so copy over those recursively too.
-	for cName, childStack := range curStackTop.childSegStacks {
+	for cName, childStack := range curStackTop.childStacks() {
 		if len(rv.childSegStacks) == 0 {
 			rv.childSegStacks = make(map[string]*segmentStack)
 		}
@@ -714,6 +726,19 @@ func (m *collection) appendChildLLSnapshot(dst *segmentStack,
 		var childSnap Snapshot
 		if src != nil {
 			childSnap, _ = src.ChildCollectionSnapshot(cName)
+
+			// A delete+recreate of the same child name mints a fresh
+			// incarNum for the child collection, but the lower level may
+			// still carry the prior incarnation's child snapshot until
+			// the next persistence drops it.  Chaining that stale child
+			// snapshot in would resurrect the deleted incarnation's keys
+			// on reads (online, before persistence).  Drop it, exactly as
+			// appendChildStacks and the persist paths do.
+			if childSnap != nil && !snapshotSameIncar(childSnap,
+				childCollection.incarNum) {
+				childSnap.Close()
+				childSnap = nil
+			}
 		}
 
 		dst.childSegStacks[cName] =
@@ -721,6 +746,34 @@ func (m *collection) appendChildLLSnapshot(dst *segmentStack,
 	}
 
 	return dst
+}
+
+// snapshotSameIncar reports whether the given lower-level child snapshot
+// belongs to the expected child-collection incarnation.
+//
+// A child collection is identified by (name, incarNum); a fast
+// delete+recreate mints a fresh incarNum so the stale incarnation is
+// dropped at merge/persist.  This is the read-path counterpart: the lower
+// level is a store Footer (or a segmentStack), which carries the
+// incarnation it was created with.  A zero incarnation means "unset"
+// (e.g. an application-provided lower level, or a footer built by path
+// that does not track incarnations), so it is conservatively treated as
+// matching to preserve the prior behavior.
+func snapshotSameIncar(ss Snapshot, incarNum uint64) bool {
+	var incarNumFound uint64
+	switch s := ss.(type) {
+	case *Footer:
+		s.m.Lock()
+		incarNumFound = s.incarNum
+		s.m.Unlock()
+	case *segmentStack:
+		s.m.Lock()
+		incarNumFound = s.incarNum
+		s.m.Unlock()
+	default:
+		return true // Unknown snapshot type; cannot verify -- don't drop.
+	}
+	return incarNumFound == 0 || incarNumFound == incarNum
 }
 
 // appendChildStacks recursively appends child segment stacks.
@@ -731,7 +784,12 @@ func (m *collection) appendChildStacks(dst, src *segmentStack) *segmentStack {
 
 	dst.a = append(dst.a, src.a...)
 
-	for cName, srcChildStack := range src.childSegStacks {
+	// Read src's child stacks under src.m (via childStacks) rather than
+	// ranging the map directly: segmentStack.decRef() nils childSegStacks at
+	// end-of-life under that same lock, so a lockless range would data-race
+	// that write.  Snapshot-then-recurse: the captured child pointers stay
+	// valid via the parent's ref for the duration of the snapshot.
+	for cName, srcChildStack := range src.childStacks() {
 		childCollection, exists := m.childCollections[cName]
 		if !exists || // This child collection was dropped recently, OR
 			// this child collection was recreated quickly.

@@ -216,6 +216,13 @@ func ScanFooter(options *StoreOptions, fref *FileRef, fileName string,
 				return nil, err
 			}
 
+			// json.Unmarshal leaves child footers with refs==0; give
+			// each the ownership ref held by its parent (as the
+			// fresh-persist path does), so a child snapshot's
+			// AddRef/Close cycle can't drive it to 0 and free it while
+			// the parent footer still references it.
+			f.initChildRefs()
+
 			// json.Unmarshal would have just loaded the map.
 			// We now need to load each segment into the map.
 			// Also recursively load child footer segment stacks.
@@ -374,6 +381,9 @@ func (f *Footer) doLoadSegments(options *StoreOptions, fref *FileRef,
 
 // ChildCollectionNames returns an array of child collection name strings.
 func (f *Footer) ChildCollectionNames() ([]string, error) {
+	// Lock: DecRef may concurrently nil f.ChildFooters at end-of-life.
+	f.m.Lock()
+	defer f.m.Unlock()
 	var childNames = make([]string, len(f.ChildFooters))
 	idx := 0
 	for name := range f.ChildFooters {
@@ -387,6 +397,13 @@ func (f *Footer) ChildCollectionNames() ([]string, error) {
 // collection by its name.
 func (f *Footer) ChildCollectionSnapshot(childCollectionName string) (
 	Snapshot, error) {
+	// Lock: the map read + child AddRef must be atomic w.r.t. DecRef,
+	// which (at end-of-life) nils f.ChildFooters and then DecRef's each
+	// child.  Holding f.m guarantees we either observe the intact map and
+	// bump the child's ref before DecRef can drop it, or observe the
+	// niled map and return cleanly.
+	f.m.Lock()
+	defer f.m.Unlock()
 	childFooter, exists := f.ChildFooters[childCollectionName]
 	if !exists {
 		return nil, nil
@@ -408,16 +425,40 @@ func (f *Footer) AddRef() {
 	f.m.Unlock()
 }
 
-// DecRef decreases the ref count on this footer
+// DecRef decreases the ref count on this footer.  A footer owns exactly
+// one ref on each of its child footers, so when a footer is finally
+// released it recursively releases that ownership on its children
+// (AddRef does NOT recurse: a child snapshot ref-counts the child footer
+// directly via ChildCollectionSnapshot).
 func (f *Footer) DecRef() {
 	f.m.Lock()
 	f.refs--
+	var children map[string]*Footer
 	if f.refs <= 0 {
 		f.SegmentLocs.DecRef()
 		f.SegmentLocs = nil
 		f.ss = nil
+		children = f.ChildFooters
+		f.ChildFooters = nil
 	}
 	f.m.Unlock()
+
+	// Release the parent's ownership ref on each child, outside the
+	// lock (child DecRef acquires the child's own lock and recurses).
+	for _, childFooter := range children {
+		childFooter.DecRef()
+	}
+}
+
+// initChildRefs recursively sets refs=1 on all descendant child footers.
+// json.Unmarshal (in ScanFooter) leaves them at 0; each child footer is
+// owned by its parent (that ownership ref is released by the parent's
+// DecRef), matching the fresh-persist path in buildNewFooter.
+func (f *Footer) initChildRefs() {
+	for _, childFooter := range f.ChildFooters {
+		childFooter.refs = 1
+		childFooter.initChildRefs()
+	}
 }
 
 // Length returns the length of this footer
@@ -446,6 +487,64 @@ func (f *Footer) segmentLocs() (SegmentLocs, *segmentStack) {
 	f.m.Unlock()
 
 	return slocs, ss
+}
+
+// anyFileRef returns a FileRef backing any of this footer's loaded
+// segments, searching its own SegmentLocs first and then its child
+// footers recursively.  It lets the store locate its current file even
+// when the top-level collection has no segments of its own (e.g. a store
+// holding only child-collection data).  Returns nil if no loaded segment
+// is found anywhere in the footer tree.
+func (f *Footer) anyFileRef() *FileRef {
+	f.m.Lock()
+	for i := range f.SegmentLocs {
+		if mref := f.SegmentLocs[i].mref; mref != nil && mref.fref != nil {
+			fref := mref.fref
+			f.m.Unlock()
+			return fref
+		}
+	}
+	children := f.ChildFooters
+	f.m.Unlock()
+
+	for _, childFooter := range children {
+		if fref := childFooter.anyFileRef(); fref != nil {
+			return fref
+		}
+	}
+
+	return nil
+}
+
+// ssWithChildren returns a segmentStack view of this footer that includes
+// its child collections' segment stacks (built recursively from
+// ChildFooters).  footer.ss itself carries ONLY the top-level segments --
+// children live in footer.ChildFooters -- so idle/full compaction (which
+// works off the footer's own segmentStack, with no incoming "higher"
+// snapshot to supply children) must use this to avoid dropping children.
+// The returned stacks are read-only views sharing the underlying segments
+// (the caller holds the footer's ref for their lifetime).
+func (f *Footer) ssWithChildren() *segmentStack {
+	if f.ss == nil {
+		return nil
+	}
+	// Build a fresh stack rather than copying *f.ss (which would copy its
+	// sync.Mutex).  footer.ss does not carry an incarNum (doLoadSegments
+	// leaves it 0); take the footer's so downstream incarNum checks match.
+	rv := &segmentStack{
+		options:            f.ss.options,
+		stats:              f.ss.stats,
+		a:                  f.ss.a,
+		lowerLevelSnapshot: f.ss.lowerLevelSnapshot,
+		incarNum:           f.incarNum,
+	}
+	if len(f.ChildFooters) > 0 {
+		rv.childSegStacks = make(map[string]*segmentStack, len(f.ChildFooters))
+		for cName, childFooter := range f.ChildFooters {
+			rv.childSegStacks[cName] = childFooter.ssWithChildren()
+		}
+	}
+	return rv
 }
 
 // --------------------------------------------------------
